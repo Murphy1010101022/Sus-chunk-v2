@@ -11,6 +11,15 @@ import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import me.suschunks.mixin.TextDisplayInvoker;
+import net.minecraft.ChatFormatting;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.network.protocol.game.ClientboundSoundPacket;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.util.Brightness;
+import net.minecraft.world.Container;
+import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.core.BlockPos;
@@ -19,6 +28,7 @@ import net.minecraft.network.protocol.game.ClientboundAddEntityPacket;
 import net.minecraft.network.protocol.game.ClientboundRemoveEntitiesPacket;
 import net.minecraft.network.protocol.game.ClientboundSetEntityDataPacket;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.tags.BlockTags;
@@ -56,7 +66,9 @@ public class SusChunks implements ModInitializer {
         REDSTONE("Redstone movement", 20),
         AMETHYST("Amethyst cluster growth", 5),
         SEAGRASS("Seagrass or kelp growth", 10),
-        VINES("Vine growth", 10);
+        VINES("Vine growth", 10),
+        PLACED("Blocks placed by a player", 5),
+        STORAGE("Storage blocks (chests, barrels, furnaces)", 3);
 
         final String label;
         final int base; // events needed at sensitivity 5
@@ -77,11 +89,20 @@ public class SusChunks implements ModInitializer {
             "pink", Blocks.PINK_STAINED_GLASS,
             "white", Blocks.WHITE_STAINED_GLASS);
 
-    private static String colour = "auto";
+    private static String colour = "red";
     private static int size = 16; // marker width in blocks
     private static int sensitivity = 5; // 1 = strict, 10 = very sensitive
 
-    private record Marker(int rating, List<Integer> ids) {}
+    private record Marker(int shape, List<Integer> ids) {}
+
+    private static final int RANGE = 10; // chunks around you
+    /** Flat overlay colours, without transparency. */
+    private static final Map<String, Integer> RGB = Map.of(
+            "red", 0xFF1010, "orange", 0xFF8800, "yellow", 0xFFE000, "green", 0x30E030,
+            "blue", 0x2060FF, "purple", 0xA030E0, "pink", 0xFF60B0, "white", 0xFFFFFF);
+    private static final Set<String> PLACED_BLOCKS = new HashSet<>();
+    private static final Map<UUID, List<Integer>> LABELS = new HashMap<>();
+    private static int lastSound = -1000;
 
     private static final String[] RATINGS = {"Low", "Medium", "High"};
     private static final String[] AUTO_COLOURS = {"yellow", "orange", "red"};
@@ -90,7 +111,7 @@ public class SusChunks implements ModInitializer {
 
     private static final class Activity {
         final int[] counts = new int[Kind.values().length];
-        final Set<Kind> announced = EnumSet.noneOf(Kind.class);
+        boolean announced;
 
         /** 0 low, 1 medium, 2 high: how far past the limit the busiest signal is. */
         int rating() {
@@ -125,6 +146,7 @@ public class SusChunks implements ModInitializer {
                 || changed(old, now, BlockStateProperties.EXTENDED)
                 || ((now.is(Blocks.REDSTONE_TORCH) || now.is(Blocks.REDSTONE_WALL_TORCH)
                         || now.is(Blocks.REDSTONE_LAMP)) && changed(old, now, BlockStateProperties.LIT));
+        if (!nearPlayer(level, pos.getX() >> 4, pos.getZ() >> 4)) return;
         Kind kind = null;
         if (redstone) {
             kind = Kind.REDSTONE;
@@ -138,17 +160,67 @@ public class SusChunks implements ModInitializer {
                 kind = Kind.VINES;
             }
         }
-        if (kind == null) return;
+        if (kind != null) add(level, pos, kind);
+    }
 
+    public static void placed(ServerLevel level, BlockPos pos) {
+        PLACED_BLOCKS.add(level.dimension() + "/" + pos.asLong());
+        if (nearPlayer(level, pos.getX() >> 4, pos.getZ() >> 4)) add(level, pos, Kind.PLACED);
+    }
+
+    private static boolean near(ServerPlayer player, int x, int z) {
+        return Math.abs((player.getBlockX() >> 4) - x) <= RANGE
+                && Math.abs((player.getBlockZ() >> 4) - z) <= RANGE;
+    }
+
+    private static boolean nearPlayer(ServerLevel level, int x, int z) {
+        return level.players().stream().anyMatch(player -> near(player, x, z));
+    }
+
+    private static void add(ServerLevel level, BlockPos pos, Kind kind) {
         Key key = new Key(level.dimension(), pos.getX() >> 4, pos.getZ() >> 4);
         Activity a = ACTIVITY.computeIfAbsent(key, k -> new Activity());
         a.counts[kind.ordinal()]++;
+        alert(level, key, a);
+    }
 
-        if (a.counts[kind.ordinal()] >= threshold(kind) && a.announced.add(kind)) {
-            Component message = Component.literal("[SusChunks] " + kind.label + " at x=" + pos.getX()
-                    + " y=" + pos.getY() + " z=" + pos.getZ());
-            for (ServerPlayer player : level.getServer().getPlayerList().getPlayers()) {
-                if (allowed(player.createCommandSourceStack())) player.sendSystemMessage(message);
+    /** One purple message and sound the first time a chunk is flagged. */
+    private static void alert(ServerLevel level, Key key, Activity a) {
+        if (a.announced || !a.suspicious()) return;
+        a.announced = true;
+        Component message = Component.literal("[SusChunks] Sus chunk at x=" + (key.x() * 16 + 8)
+                + " z=" + (key.z() * 16 + 8) + ": " + describe(a)).withStyle(ChatFormatting.LIGHT_PURPLE);
+        MinecraftServer server = level.getServer();
+        boolean sound = server.getTickCount() - lastSound > 100; // at most one sound per 5 seconds
+        if (sound) lastSound = server.getTickCount();
+        for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+            if (!allowed(player.createCommandSourceStack())) continue;
+            player.sendSystemMessage(message);
+            if (sound) {
+                player.connection.send(new ClientboundSoundPacket(
+                        BuiltInRegistries.SOUND_EVENT.wrapAsHolder(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE),
+                        SoundSource.MASTER, player.getX(), player.getY(), player.getZ(), 1f, 1f, 0L));
+            }
+        }
+    }
+
+    /** Counts chests and similar near each player, including ones placed before the mod. */
+    private static void countStorage(ServerPlayer player) {
+        ServerLevel level = player.level();
+        int px = player.getBlockX() >> 4, pz = player.getBlockZ() >> 4;
+        for (int x = px - RANGE; x <= px + RANGE; x++) {
+            for (int z = pz - RANGE; z <= pz + RANGE; z++) {
+                if (!level.hasChunk(x, z)) continue;
+                int count = 0;
+                for (BlockEntity entity : level.getChunk(x, z).getBlockEntities().values()) {
+                    if (entity instanceof Container) count++;
+                }
+                Key key = new Key(level.dimension(), x, z);
+                Activity a = ACTIVITY.get(key);
+                if (a == null && count == 0) continue;
+                if (a == null) ACTIVITY.put(key, a = new Activity());
+                a.counts[Kind.STORAGE.ordinal()] = count;
+                alert(level, key, a);
             }
         }
     }
@@ -193,9 +265,10 @@ public class SusChunks implements ModInitializer {
         // Every 2 seconds, show holograms for newly flagged chunks.
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             if (server.getTickCount() % 40 != 0) return;
-            for (UUID id : VIEWERS) {
-                ServerPlayer player = server.getPlayerList().getPlayer(id);
-                if (player != null) show(player);
+            for (ServerPlayer player : server.getPlayerList().getPlayers()) {
+                if (!allowed(player.createCommandSourceStack())) continue;
+                countStorage(player);
+                if (VIEWERS.contains(player.getUUID())) show(player);
             }
         });
 
@@ -204,12 +277,16 @@ public class SusChunks implements ModInitializer {
             ACTIVITY.clear();
             VIEWERS.clear();
             SHOWN.clear();
+            LABELS.clear();
+            PLACED_BLOCKS.clear();
+            lastSound = -1000;
         });
     }
 
     private static int toggle(CommandSourceStack source) throws CommandSyntaxException {
         ServerPlayer player = source.getPlayerOrException();
         if (VIEWERS.remove(player.getUUID())) {
+            clearLabels(player);
             hide(player);
             player.sendSystemMessage(Component.literal("Overlay off."));
             return 1;
@@ -249,77 +326,154 @@ public class SusChunks implements ModInitializer {
         return String.join(", ", parts);
     }
 
-    /** Sends see-through tiles that follow the ground, to this player only. */
+    /** Flat colour over natural ground, a beam into the sky, only for this player. */
     private static void show(ServerPlayer player) {
         ServerLevel level = player.level();
         Map<Key, Marker> shown = SHOWN.computeIfAbsent(player.getUUID(), id -> new HashMap<>());
-        // Forget markers from another dimension: the game drops them on travel.
         shown.keySet().removeIf(key -> !key.dimension().equals(level.dimension()));
+        shown.entrySet().removeIf(entry -> {
+            if (near(player, entry.getKey().x(), entry.getKey().z())) return false;
+            remove(player, entry.getValue());
+            return true;
+        });
 
         for (Map.Entry<Key, Activity> entry : ACTIVITY.entrySet()) {
             Key key = entry.getKey();
-            Activity a = entry.getValue();
-            if (!a.suspicious() || !key.dimension().equals(level.dimension())
-                    || !level.hasChunk(key.x(), key.z())) continue;
+            if (!entry.getValue().suspicious() || !key.dimension().equals(level.dimension())
+                    || !near(player, key.x(), key.z()) || !level.hasChunk(key.x(), key.z())) continue;
 
-            int rating = a.rating();
+            List<int[]> areas = areas(player, key);
+            int shape = 1;
+            for (int[] area : areas) shape = 31 * shape + java.util.Arrays.hashCode(area);
             Marker old = shown.get(key);
-            if (old != null && old.rating() == rating) continue;
+            if (old != null && old.shape() == shape) continue;
             if (old != null) remove(player, old);
 
-            String name = colour.equals("auto") ? AUTO_COLOURS[rating] : colour;
-            BlockState glass = COLOURS.get(name).defaultBlockState();
-            int startX = key.x() * 16 + (16 - size) / 2;
-            int startZ = key.z() * 16 + (16 - size) / 2;
             List<Integer> ids = new ArrayList<>();
-            for (int x = 0; x < size; x += 2) {
-                for (int z = 0; z < size; z += 2) {
-                    int w = Math.min(2, size - x);
-                    int d = Math.min(2, size - z);
-                    int top = level.getMinY();
-                    for (int i = 0; i < w; i++) {
-                        for (int j = 0; j < d; j++) {
-                            top = Math.max(top, ground(player, startX + x + i, startZ + z + j));
-                        }
-                    }
-                    ids.add(tile(player, glass, startX + x, top + 1, startZ + z, w, d));
-                }
-            }
-            shown.put(key, new Marker(rating, ids));
+            int argb = 0x90000000 | RGB.get(colour);
+            for (int[] r : areas) ids.add(flat(player, argb, r[0], r[1], r[2], r[3], r[4]));
+
+            int bx = key.x() * 16 + 8, bz = key.z() * 16 + 8;
+            ids.add(beam(player, bx, ground(player, bx, bz) + 1, bz));
+            shown.put(key, new Marker(shape, ids));
         }
     }
 
-    /** Highest ground block, ignoring trees and plants. In the Nether, the floor below you. */
+    private static boolean natural(BlockState state) {
+        return state.is(BlockTags.DIRT) || state.is(BlockTags.SAND) || state.is(BlockTags.SNOW)
+                || state.is(BlockTags.ICE) || state.is(BlockTags.TERRACOTTA)
+                || state.is(BlockTags.BASE_STONE_OVERWORLD) || state.is(BlockTags.BASE_STONE_NETHER)
+                || state.is(Blocks.GRAVEL) || state.is(Blocks.CLAY) || state.is(Blocks.SANDSTONE)
+                || state.is(Blocks.RED_SANDSTONE) || state.is(Blocks.WATER) || state.is(Blocks.END_STONE);
+    }
+
+    /** Top of the column, looking past air, trees, grass and flowers. */
     private static int ground(ServerPlayer player, int x, int z) {
         ServerLevel level = player.level();
         int y = level.dimensionType().hasCeiling()
                 ? player.getBlockY() + 2
-                : level.getHeight(Heightmap.Types.MOTION_BLOCKING_NO_LEAVES, x, z) - 1;
+                : level.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) - 1;
         BlockPos.MutableBlockPos pos = new BlockPos.MutableBlockPos(x, y, z);
         while (pos.getY() > level.getMinY()) {
             BlockState state = level.getBlockState(pos);
-            if (!state.getFluidState().isEmpty() || (state.blocksMotion()
-                    && !state.is(BlockTags.LOGS) && !state.is(BlockTags.LEAVES))) break;
+            boolean skip = state.isAir() || state.is(BlockTags.LOGS) || state.is(BlockTags.LEAVES)
+                    || state.is(BlockTags.FLOWERS)
+                    || (state.canBeReplaced() && state.getFluidState().isEmpty());
+            if (!skip) break;
             pos.move(0, -1, 0);
         }
         return pos.getY();
     }
 
-    /** A thin fake display entity. Never added to the world, so nothing is saved. */
-    private static int tile(ServerPlayer player, BlockState glass, int x, int y, int z, int w, int d) {
-        Display.BlockDisplay sheet = new Display.BlockDisplay(EntityType.BLOCK_DISPLAY, player.level());
-        sheet.setPos(x, y + 0.02, z);
-        ((BlockDisplayInvoker) sheet).suschunks$setBlockState(glass);
-        ((DisplayInvoker) sheet).suschunks$setTransformation(new Transformation(
-                new Vector3f(), new Quaternionf(), new Vector3f(w, 0.05f, d), new Quaternionf()));
-        ((DisplayInvoker) sheet).suschunks$setViewRange(10f);
+    /** Rectangles {x, y, z, width, depth} of natural ground, leaving gaps at builds. */
+    private static List<int[]> areas(ServerPlayer player, Key key) {
+        ServerLevel level = player.level();
+        int startX = key.x() * 16 + (16 - size) / 2;
+        int startZ = key.z() * 16 + (16 - size) / 2;
+        Integer[][] height = new Integer[size][size];
+        for (int x = 0; x < size; x++) {
+            for (int z = 0; z < size; z++) {
+                BlockPos pos = new BlockPos(startX + x, ground(player, startX + x, startZ + z), startZ + z);
+                if (natural(level.getBlockState(pos))
+                        && !PLACED_BLOCKS.contains(level.dimension() + "/" + pos.asLong())) {
+                    height[x][z] = pos.getY() + 1;
+                }
+            }
+        }
+        List<int[]> areas = new ArrayList<>();
+        for (int x = 0; x < size; x++) {
+            for (int z = 0; z < size; z++) {
+                Integer y = height[x][z];
+                if (y == null) continue;
+                int d = 1;
+                while (z + d < size && y.equals(height[x][z + d])) d++;
+                int w = 1;
+                grow:
+                while (x + w < size) {
+                    for (int j = z; j < z + d; j++) {
+                        if (!y.equals(height[x + w][j])) break grow;
+                    }
+                    w++;
+                }
+                for (int i = x; i < x + w; i++) {
+                    for (int j = z; j < z + d; j++) height[i][j] = null;
+                }
+                areas.add(new int[] {startX + x, y, startZ + z, w, d});
+            }
+        }
+        return areas;
+    }
 
-        player.connection.send(new ClientboundAddEntityPacket(sheet.getId(), sheet.getUUID(),
-                sheet.getX(), sheet.getY(), sheet.getZ(), 0f, 0f,
-                EntityType.BLOCK_DISPLAY, 0, Vec3.ZERO, 0));
+    /** A plain colour rectangle: the background of a blank text display, laid flat. */
+    private static int flat(ServerPlayer player, int argb, int x, int y, int z, int w, int d) {
+        Display.TextDisplay sheet = new Display.TextDisplay(EntityType.TEXT_DISPLAY, player.level());
+        sheet.setPos(x, y + 0.02, z);
+        ((TextDisplayInvoker) sheet).suschunks$setText(Component.literal(" "));
+        ((TextDisplayInvoker) sheet).suschunks$setBackgroundColor(argb);
+        ((DisplayInvoker) sheet).suschunks$setTransformation(new Transformation(
+                new Vector3f(0.4f * w, 0f, d), new Quaternionf().rotationX((float) (-Math.PI / 2)),
+                new Vector3f(8f * w, 4f * d, 1f), new Quaternionf()));
+        return send(player, sheet);
+    }
+
+    private static int beam(ServerPlayer player, int x, int y, int z) {
+        Display.BlockDisplay beam = new Display.BlockDisplay(EntityType.BLOCK_DISPLAY, player.level());
+        beam.setPos(x, y, z);
+        ((BlockDisplayInvoker) beam).suschunks$setBlockState(COLOURS.get(colour).defaultBlockState());
+        ((DisplayInvoker) beam).suschunks$setTransformation(new Transformation(
+                new Vector3f(-0.3f, 0f, -0.3f), new Quaternionf(),
+                new Vector3f(0.6f, 320f, 0.6f), new Quaternionf()));
+        return send(player, beam);
+    }
+
+    /** Sends a fake entity. It is never added to the world, so nothing is saved. */
+    private static int send(ServerPlayer player, Display display) {
+        ((DisplayInvoker) display).suschunks$setViewRange(20f);
+        ((DisplayInvoker) display).suschunks$setBrightness(Brightness.FULL_BRIGHT);
+        player.connection.send(new ClientboundAddEntityPacket(display.getId(), display.getUUID(),
+                display.getX(), display.getY(), display.getZ(), 0f, 0f,
+                display.getType(), 0, Vec3.ZERO, 0));
         player.connection.send(new ClientboundSetEntityDataPacket(
-                sheet.getId(), sheet.getEntityData().getNonDefaultValues()));
-        return sheet.getId();
+                display.getId(), display.getEntityData().getNonDefaultValues()));
+        return display.getId();
+    }
+
+    /** Text that faces you and shows through blocks. */
+    static void label(ServerPlayer player, Vec3 at, String text) {
+        Display.TextDisplay label = new Display.TextDisplay(EntityType.TEXT_DISPLAY, player.level());
+        label.setPos(at.x, at.y, at.z);
+        ((TextDisplayInvoker) label).suschunks$setText(Component.literal(text));
+        ((TextDisplayInvoker) label).suschunks$setBackgroundColor(0xC0601090);
+        ((TextDisplayInvoker) label).suschunks$setFlags((byte) 2); // see through walls
+        ((DisplayInvoker) label).suschunks$setBillboard(Display.BillboardConstraints.CENTER);
+        ((DisplayInvoker) label).suschunks$setTransformation(new Transformation(
+                new Vector3f(), new Quaternionf(), new Vector3f(3f, 3f, 3f), new Quaternionf()));
+        LABELS.computeIfAbsent(player.getUUID(), id -> new ArrayList<>()).add(send(player, label));
+    }
+
+    static void clearLabels(ServerPlayer player) {
+        List<Integer> ids = LABELS.remove(player.getUUID());
+        if (ids != null) remove(player, new Marker(0, ids));
     }
 
     private static void remove(ServerPlayer player, Marker marker) {
@@ -343,9 +497,9 @@ public class SusChunks implements ModInitializer {
 
     private static int setColour(CommandSourceStack source, String name) throws CommandSyntaxException {
         ServerPlayer player = source.getPlayerOrException();
-        if (!name.equals("auto") && !COLOURS.containsKey(name)) {
+        if (!COLOURS.containsKey(name)) {
             player.sendSystemMessage(Component.literal(
-                    "Colours: auto, red, orange, yellow, green, blue, purple, pink, white"));
+                    "Colours: red, orange, yellow, green, blue, purple, pink, white"));
             return 0;
         }
         colour = name;
@@ -377,8 +531,8 @@ public class SusChunks implements ModInitializer {
         Properties p = new Properties();
         try (Reader reader = Files.newBufferedReader(configFile())) {
             p.load(reader);
-            String c = p.getProperty("colour", "auto").trim();
-            if (c.equals("auto") || COLOURS.containsKey(c)) colour = c;
+            String c = p.getProperty("colour", "red").trim();
+            if (COLOURS.containsKey(c)) colour = c;
             size = Math.clamp(Integer.parseInt(p.getProperty("size", "16").trim()), 2, 16);
             sensitivity = Math.clamp(Integer.parseInt(p.getProperty("sensitivity", "5").trim()), 1, 10);
         } catch (IOException | NumberFormatException e) {

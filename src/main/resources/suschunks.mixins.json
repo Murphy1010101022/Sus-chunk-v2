@@ -5,7 +5,9 @@
   "mixins": [
     "LevelChunkMixin",
     "DisplayInvoker",
-    "BlockDisplayInvoker"
+    "BlockDisplayInvoker",
+    "TextDisplayInvoker",
+    "BlockItemMixin"
   ],
   "injectors": {
     "defaultRequire": 1

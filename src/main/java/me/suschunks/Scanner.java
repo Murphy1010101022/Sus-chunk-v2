@@ -6,6 +6,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
 import java.util.BitSet;
@@ -20,7 +21,7 @@ final class Scanner {
     private final int minX, minY, minZ, sx, sy, sz;
     private final BitSet air, solid, used;
 
-    private record Found(int size, String text) {}
+    private record Found(int size, String text, String label, Vec3 centre) {}
 
     private Scanner(ServerLevel level, int cx, int cz, int radius) {
         minX = (cx - radius) * 16;
@@ -95,7 +96,9 @@ final class Scanner {
                         int x = minX + (alongX ? a - run : b + 1);
                         int z = minZ + (alongX ? b + 1 : a - run);
                         out.add(new Found(run, "3x3 tunnel, " + run + " blocks long, from x=" + x
-                                + " y=" + (minY + y + 1) + " z=" + z + " heading " + (alongX ? "+X" : "+Z")));
+                                + " y=" + (minY + y + 1) + " z=" + z + " heading " + (alongX ? "+X" : "+Z"), "Tunnel: " + run + " blocks",
+                                new Vec3(x + (alongX ? run / 2.0 : 0.5), minY + y + 1.5,
+                                        z + (alongX ? 0.5 : run / 2.0))));
                     }
                     run = 0;
                 }
@@ -113,9 +116,13 @@ final class Scanner {
             int head = 0, tail = 0;
             queue[tail++] = start;
             open.clear(start);
+            long sumX = 0, sumY = 0, sumZ = 0;
             while (head < tail) {
                 int i = queue[head++];
                 int y = i % sy, z = (i / sy) % sz, x = i / sy / sz;
+                sumX += x;
+                sumY += y;
+                sumZ += z;
                 for (int[] s : steps) {
                     int nx = x + s[0], ny = y + s[1], nz = z + s[2];
                     if (!get(open, nx, ny, nz)) continue;
@@ -127,7 +134,9 @@ final class Scanner {
             String name = tail < 1500 ? "Small cave" : tail < 8000 ? "Medium cave" : "Big cave";
             out.add(new Found(tail, name + ", about " + tail + " blocks of space, near x="
                     + (minX + start / sy / sz) + " y=" + (minY + start % sy)
-                    + " z=" + (minZ + (start / sy) % sz)));
+                    + " z=" + (minZ + (start / sy) % sz), name,
+                    new Vec3(minX + (double) sumX / tail, minY + (double) sumY / tail,
+                            minZ + (double) sumZ / tail)));
         }
     }
 
@@ -138,6 +147,7 @@ final class Scanner {
         scanner.tunnels(false, tunnels);
         List<Found> caves = new ArrayList<>();
         scanner.caves(caves);
+        SusChunks.clearLabels(player);
         report(player, "tunnel(s)", tunnels);
         report(player, "cave(s)", caves);
     }
@@ -146,6 +156,9 @@ final class Scanner {
         found.sort(Comparator.comparingInt(Found::size).reversed());
         player.sendSystemMessage(Component.literal("[SusChunks] " + found.size() + " " + what
                 + (found.size() > 8 ? ", biggest 8:" : "")));
-        found.stream().limit(8).forEach(f -> player.sendSystemMessage(Component.literal(f.text())));
+        found.stream().limit(8).forEach(f -> {
+            player.sendSystemMessage(Component.literal(f.text()));
+            SusChunks.label(player, f.centre(), f.label());
+        });
     }
 }
